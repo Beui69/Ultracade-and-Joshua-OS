@@ -17,6 +17,8 @@ images or ISOs. To use any of this you need a legally owned copy of JoshuaOS. Bo
 programs are assembled from files on your own install media (see
 [`examples/hello-joshua/README.md`](examples/hello-joshua/README.md)).
 
+Reference images of UltraCade hardware and media can be found on [Archive.org](https://archive.org/search?query=ultracade).
+
 This project is not affiliated with UltraCade. "UltraCade", "Arcade Legends" and "Joshua" are
 names of their respective owners.
 
