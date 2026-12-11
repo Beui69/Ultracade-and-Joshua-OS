@@ -1,0 +1,37 @@
+# Disk images, ISOs and firmware: never commit JoshuaOS media
+*.img
+*.iso
+*.qcow2
+*.IMA
+*.IMZ
+*.bin
+
+# UltraCade / JoshuaOS files
+*.SYS
+*.sys
+*.DRV
+*.drv
+*.JEX
+*.jex
+*.NUM
+
+# Archives and build output
+*.zip
+*.7z
+*.tar
+*.tar.*
+*.exe
+*.dll
+*.o
+*.data
+qemu-i810-build/
+win-build/
+boot/
+examples/hello-joshua/boot/
+
+# Run artifacts
+*.pid
+*.ppm
+qemu-*.log
+*.rej
+*.orig

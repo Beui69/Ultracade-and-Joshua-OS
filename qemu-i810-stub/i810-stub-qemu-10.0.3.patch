@@ -1,0 +1,1048 @@
+diff --git a/hw/display/i810-stub.c b/hw/display/i810-stub.c
+new file mode 100644
+index 0000000..3c41024
+--- /dev/null
++++ b/hw/display/i810-stub.c
+@@ -0,0 +1,1030 @@
++/*
++ * i810-stub: minimal fake Intel i810 (8086:7121) graphics for JoshuaOS ULTRA.DRV.
++ * Legacy VGA via QEMU vga core; BAR0 = 64MB aperture translated via GTT to
++ * guest RAM; BAR1 = 512KB MMIO register file with a few behaviours.
++ * Every access to an MMIO offset we do not model is logged to $I810_LOG.
++ */
++#include "qemu/osdep.h"
++#include <math.h>
++#include "qemu/units.h"
++#include "qemu/timer.h"
++#include "hw/pci/pci_device.h"
++#include "hw/qdev-properties.h"
++#include "exec/address-spaces.h"
++#include "vga_int.h"
++#include "ui/console.h"
++#include "ui/pixel_ops.h"
++#include "qom/object.h"
++#include "system/system.h"
++#include "hw/boards.h"
++
++#define TYPE_I810_STUB "i810-stub"
++OBJECT_DECLARE_SIMPLE_TYPE(I810State, I810_STUB)
++
++#define APER_SIZE   (64 * MiB)
++#define MMIO_SIZE   (512 * KiB)
++#define GTT_OFF     0x10000
++#define GTT_ENTRIES (APER_SIZE >> 12)
++#define STOLEN_SIZE (16 * MiB)
++
++struct I810State {
++    PCIDevice dev;
++    VGACommonState vga;
++    MemoryRegion aper;
++    MemoryRegion mmio;
++    MemoryRegion vgaio;
++    uint32_t *regs;            /* MMIO_SIZE bytes */
++    uint32_t devid;
++    FILE *log;
++    uint16_t seen[MMIO_SIZE / 4];   /* per-dword access counter for log throttling */
++    uint64_t aper_rd, aper_wr, aper_unmapped;
++    uint64_t win_wr;
++    uint8_t *stolen;          /* backs GTT entries that point past end of RAM */
++    uint64_t ram_top;
++    uint64_t stolen_hits;
++    uint32_t win_min, win_max;
++    uint32_t ring_cmds, ring_unknown, ring3d_logged;
++    uint32_t front_addr, front_pitch, dest_info;
++    bool front_valid;
++    /* minimal 3D state */
++    uint32_t map1[2], map2[2], map3[2];
++    uint32_t vfmt, blendctl, alphastage, colorstage, destvars;
++    uint32_t drawrect[4], scissor[2];
++    uint32_t prims;
++    bool hires;
++    int hw, hh, hbpp, hpitch;
++    uint32_t hstart;
++    uint8_t st00_toggle;
++    Notifier exit_notifier;
++};
++
++static void ilog(I810State *s, const char *fmt, ...) G_GNUC_PRINTF(2, 3);
++static void ilog(I810State *s, const char *fmt, ...)
++{
++    va_list ap;
++    if (!s->log) {
++        return;
++    }
++    fprintf(s->log, "[%10" PRId64 "ms] ",
++            qemu_clock_get_ms(QEMU_CLOCK_VIRTUAL));
++    va_start(ap, fmt);
++    vfprintf(s->log, fmt, ap);
++    va_end(ap);
++    fputc('\n', s->log);
++    fflush(s->log);
++}
++
++static bool log_ok(I810State *s, hwaddr off)
++{
++    uint16_t *c = &s->seen[(off & (MMIO_SIZE - 1)) >> 2];
++    if (*c < 40) {
++        (*c)++;
++        return true;
++    }
++    if (*c < 0xffff) {
++        (*c)++;
++    }
++    return (*c % 4096) == 0;
++}
++
++/* ---------- GTT / aperture ---------- */
++
++static inline uint32_t gtt_entry(I810State *s, uint32_t page)
++{
++    return s->regs[(GTT_OFF >> 2) + (page & (GTT_ENTRIES - 1))];
++}
++
++static bool gtt_xlate(I810State *s, uint32_t gaddr, hwaddr *pa)
++{
++    uint32_t e = gtt_entry(s, (gaddr & (APER_SIZE - 1)) >> 12);
++    if (!(e & 1)) {
++        return false;
++    }
++    *pa = (e & 0xfffff000u) | (gaddr & 0xfff);
++    return true;
++}
++
++static void gmem_rw(I810State *s, uint32_t gaddr, void *buf, int len, bool wr)
++{
++    uint8_t *p = buf;
++    while (len > 0) {
++        int chunk = MIN(len, 0x1000 - (gaddr & 0xfff));
++        hwaddr pa;
++        if (gtt_xlate(s, gaddr, &pa) && pa >= s->ram_top &&
++            pa + chunk <= s->ram_top + STOLEN_SIZE) {
++            /*
++             * Real i810 boards steal UMA memory at the top of RAM, hidden
++             * from the BIOS memory map. JoshuaOS maps it at end-of-RAM, which
++             * in QEMU is unbacked, so back it with device memory.
++             */
++            uint8_t *m = s->stolen + (pa - s->ram_top);
++            if (!s->stolen_hits++) {
++                ilog(s, "stolen memory in use: pa=%" HWADDR_PRIx, pa);
++            }
++            if (wr) {
++                memcpy(m, p, chunk);
++            } else {
++                memcpy(p, m, chunk);
++            }
++        } else if (gtt_xlate(s, gaddr, &pa)) {
++            if (wr) {
++                address_space_write(&address_space_memory, pa,
++                                    MEMTXATTRS_UNSPECIFIED, p, chunk);
++            } else {
++                address_space_read(&address_space_memory, pa,
++                                   MEMTXATTRS_UNSPECIFIED, p, chunk);
++            }
++        } else {
++            s->aper_unmapped++;
++            if (s->aper_unmapped < 20 || (s->aper_unmapped % 100000) == 0) {
++                ilog(s, "APER %s unmapped gaddr=%08x (gtt=%08x) n=%" PRIu64,
++                     wr ? "WR" : "RD", gaddr,
++                     gtt_entry(s, (gaddr & (APER_SIZE - 1)) >> 12),
++                     s->aper_unmapped);
++            }
++            if (!wr) {
++                memset(p, 0, chunk);
++            }
++        }
++        p += chunk;
++        gaddr += chunk;
++        len -= chunk;
++    }
++}
++
++static uint64_t aper_read(void *opaque, hwaddr addr, unsigned size)
++{
++    I810State *s = opaque;
++    uint64_t v = 0;
++    s->aper_rd++;
++    gmem_rw(s, addr, &v, size, false);
++    return le64_to_cpu(v);
++}
++
++static void aper_write(void *opaque, hwaddr addr, uint64_t val, unsigned size)
++{
++    I810State *s = opaque;
++    uint64_t v = cpu_to_le64(val);
++    s->aper_wr++;
++    s->win_wr++;
++    if (addr < s->win_min) s->win_min = addr;
++    if (addr > s->win_max) s->win_max = addr;
++    gmem_rw(s, addr, &v, size, true);
++}
++
++static const MemoryRegionOps aper_ops = {
++    .read = aper_read,
++    .write = aper_write,
++    .endianness = DEVICE_LITTLE_ENDIAN,
++    .valid = { .min_access_size = 1, .max_access_size = 8 },
++    .impl = { .min_access_size = 1, .max_access_size = 8 },
++};
++
++/* ---------- VGA port wrapper (I/O space and MMIO mirror) ---------- */
++
++static uint32_t vga_rd(I810State *s, uint32_t port)
++{
++    uint32_t v;
++    if (port == 0x3c2) {           /* input status 0: toggle bit 7 */
++        s->st00_toggle ^= 0x80;
++        return (s->vga.st00 & 0x7f) | s->st00_toggle;
++    }
++    if (port == 0x3da || port == 0x3ba) { /* toggle display-enable + vretrace */
++        v = vga_ioport_read(&s->vga, port);
++        return v;
++    }
++    v = vga_ioport_read(&s->vga, port);
++    if ((port == 0x3d5 || port == 0x3b5) && s->vga.cr_index > 0x18) {
++        ilog(s, "VGA RD CR%02x = %02x", s->vga.cr_index, v);
++    }
++    if (port == 0x3cf && s->vga.gr_index > 0x08) {
++        ilog(s, "VGA RD GR%02x = %02x", s->vga.gr_index, v);
++    }
++    if (port == 0x3c5 && s->vga.sr_index > 0x04) {
++        ilog(s, "VGA RD SR%02x = %02x", s->vga.sr_index, v);
++    }
++    return v;
++}
++
++static void vga_wr(I810State *s, uint32_t port, uint32_t v)
++{
++    if ((port == 0x3d5 || port == 0x3b5) && s->vga.cr_index > 0x18) {
++        ilog(s, "VGA WR CR%02x = %02x", s->vga.cr_index, v & 0xff);
++    }
++    if (port == 0x3cf && s->vga.gr_index > 0x08) {
++        ilog(s, "VGA WR GR%02x = %02x", s->vga.gr_index, v & 0xff);
++    }
++    if (port == 0x3c5 && s->vga.sr_index > 0x04) {
++        ilog(s, "VGA WR SR%02x = %02x", s->vga.sr_index, v & 0xff);
++    }
++    vga_ioport_write(&s->vga, port, v & 0xff);
++}
++
++static uint64_t vgaio_read(void *opaque, hwaddr addr, unsigned size)
++{
++    I810State *s = opaque;
++    uint64_t v = 0;
++    for (unsigned i = 0; i < size; i++) {
++        v |= (uint64_t)vga_rd(s, 0x3b0 + addr + i) << (8 * i);
++    }
++    return v;
++}
++
++static void vgaio_write(void *opaque, hwaddr addr, uint64_t val, unsigned size)
++{
++    I810State *s = opaque;
++    for (unsigned i = 0; i < size; i++) {
++        vga_wr(s, 0x3b0 + addr + i, (val >> (8 * i)) & 0xff);
++    }
++}
++
++static const MemoryRegionOps vgaio_ops = {
++    .read = vgaio_read,
++    .write = vgaio_write,
++    .endianness = DEVICE_LITTLE_ENDIAN,
++    .valid = { .min_access_size = 1, .max_access_size = 4 },
++    .impl = { .min_access_size = 1, .max_access_size = 4 },
++};
++
++/* ---------- 2D blitter / ring ---------- */
++
++static int bpp_from_br13(uint32_t br13)
++{
++    switch ((br13 >> 24) & 3) {
++    case 0: return 1;
++    case 1: case 2: return 2;
++    default: return 4;
++    }
++}
++
++static void fill_rect(I810State *s, uint32_t dst, int pitch, int x1, int y1,
++                      int x2, int y2, int cpp, uint32_t color)
++{
++    int w = x2 - x1;
++    if (w <= 0 || y2 <= y1 || w > 4096) {
++        return;
++    }
++    uint8_t *line = g_malloc(w * cpp);
++    for (int x = 0; x < w; x++) {
++        memcpy(line + x * cpp, &color, cpp);
++    }
++    for (int y = y1; y < y2; y++) {
++        gmem_rw(s, dst + y * pitch + x1 * cpp, line, w * cpp, true);
++    }
++    g_free(line);
++}
++
++static void copy_rect(I810State *s, uint32_t dst, int dpitch, int dx, int dy,
++                      uint32_t src, int spitch, int sx, int sy,
++                      int w, int h, int cpp)
++{
++    if (w <= 0 || h <= 0 || w > 4096) {
++        return;
++    }
++    int n = w * cpp;
++    uint8_t *buf = g_malloc((size_t)n * h);
++    for (int y = 0; y < h; y++) {
++        gmem_rw(s, src + (sy + y) * spitch + sx * cpp, buf + y * n, n, false);
++    }
++    for (int y = 0; y < h; y++) {
++        gmem_rw(s, dst + (dy + y) * dpitch + dx * cpp, buf + y * n, n, true);
++    }
++    g_free(buf);
++}
++
++
++/* ---------- minimal i810 3D: textured / flat triangle fans ---------- */
++
++static inline float u2f(uint32_t u)
++{
++    float f;
++    memcpy(&f, &u, 4);
++    return f;
++}
++
++typedef struct { float x, y, u, v; uint32_t argb; } Vtx;
++
++static void texel_argb(uint32_t fmt1, uint16_t t, int *a, int *r, int *g, int *b)
++{
++    int pf = (fmt1 >> 21) & 3;
++    int f = (fmt1 >> 24) & 7;
++    if (f == 1) {           /* 8bpp: treat as grey */
++        *a = 255; *r = *g = *b = t & 0xff;
++        return;
++    }
++    switch (pf) {
++    case 0: /* RGB565 */
++        *a = 255;
++        *r = ((t >> 11) & 0x1f) * 255 / 31;
++        *g = ((t >> 5) & 0x3f) * 255 / 63;
++        *b = (t & 0x1f) * 255 / 31;
++        break;
++    case 1: /* ARGB1555 */
++        *a = (t & 0x8000) ? 255 : 0;
++        *r = ((t >> 10) & 0x1f) * 255 / 31;
++        *g = ((t >> 5) & 0x1f) * 255 / 31;
++        *b = (t & 0x1f) * 255 / 31;
++        break;
++    case 2: /* ARGB4444 */
++        *a = ((t >> 12) & 0xf) * 17;
++        *r = ((t >> 8) & 0xf) * 17;
++        *g = ((t >> 4) & 0xf) * 17;
++        *b = (t & 0xf) * 17;
++        break;
++    default: /* AY88 */
++        *a = t >> 8; *r = *g = *b = t & 0xff;
++        break;
++    }
++}
++
++static void draw_tri(I810State *s, Vtx *v0, Vtx *v1, Vtx *v2, bool textured,
++                     uint32_t tbase, int tpitch, int tw, int th, uint32_t fmt1,
++                     bool blend, bool mod_alpha)
++{
++    uint32_t dbase = s->dest_info & 0x03fff000;
++    int dpitch = 512 << (s->dest_info & 7);
++    int dpf = (s->destvars >> 8) & 7;      /* 1 = 555, 2 = 565 */
++    /* DRAWING_RECT_INFO: dw2=ymin<<16|xmin, dw3=ymax<<16|xmax, dw4=yorg<<16|xorg */
++    int cx0 = s->drawrect[1] & 0xffff, cy0 = s->drawrect[1] >> 16;
++    int cx1 = s->drawrect[2] & 0xffff, cy1 = s->drawrect[2] >> 16;
++    int ox = s->drawrect[3] & 0xffff, oy = s->drawrect[3] >> 16;
++    if (!s->drawrect[2]) {
++        cx0 = 0; cy0 = 0; cx1 = 2047; cy1 = 2047;
++    }
++    Vtx t0 = *v0, t1 = *v1, t2 = *v2;
++    t0.x += ox; t0.y += oy; t1.x += ox; t1.y += oy; t2.x += ox; t2.y += oy;
++    v0 = &t0; v1 = &t1; v2 = &t2;
++    float area = (v1->x - v0->x) * (v2->y - v0->y) - (v2->x - v0->x) * (v1->y - v0->y);
++    if (fabsf(area) < 1e-6f) {
++        return;
++    }
++    int minx = floorf(MIN(v0->x, MIN(v1->x, v2->x)));
++    int maxx = ceilf(MAX(v0->x, MAX(v1->x, v2->x)));
++    int miny = floorf(MIN(v0->y, MIN(v1->y, v2->y)));
++    int maxy = ceilf(MAX(v0->y, MAX(v1->y, v2->y)));
++    minx = MAX(minx, cx0); miny = MAX(miny, cy0);
++    maxx = MIN(maxx, cx1 + 1); maxy = MIN(maxy, cy1 + 1);
++    if (minx >= maxx || miny >= maxy) {
++        return;
++    }
++    int w = maxx - minx;
++    uint16_t *row = g_malloc(w * 2);
++    uint16_t *trow = textured ? g_malloc(tpitch) : NULL;
++    int trow_v = -1;
++    for (int y = miny; y < maxy; y++) {
++        bool dirty = false;
++        gmem_rw(s, dbase + y * dpitch + minx * 2, row, w * 2, false);
++        for (int x = minx; x < maxx; x++) {
++            float px = x + 0.5f, py = y + 0.5f;
++            float w0 = ((v1->x - px) * (v2->y - py) - (v2->x - px) * (v1->y - py)) / area;
++            float w1 = ((v2->x - px) * (v0->y - py) - (v0->x - px) * (v2->y - py)) / area;
++            float w2 = 1.0f - w0 - w1;
++            if (w0 < -1e-4f || w1 < -1e-4f || w2 < -1e-4f) {
++                continue;
++            }
++            uint32_t vc = v0->argb;
++            int a = vc >> 24, r = (vc >> 16) & 0xff, g = (vc >> 8) & 0xff, b = vc & 0xff;
++            if (textured) {
++                float u = w0 * v0->u + w1 * v1->u + w2 * v2->u;
++                float vv = w0 * v0->v + w1 * v1->v + w2 * v2->v;
++                int tu = (int)floorf(u), tv = (int)floorf(vv);
++                tu = tu < 0 ? 0 : (tu >= tw ? tw - 1 : tu);
++                tv = tv < 0 ? 0 : (tv >= th ? th - 1 : tv);
++                if (tv != trow_v) {
++                    gmem_rw(s, tbase + tv * tpitch, trow, tpitch, false);
++                    trow_v = tv;
++                }
++                int ta, tr, tg, tb;
++                texel_argb(fmt1, le16_to_cpu(trow[tu]), &ta, &tr, &tg, &tb);
++                r = tr; g = tg; b = tb;
++                a = mod_alpha ? ta * a / 255 : ta;
++            }
++            uint16_t *dp = &row[x - minx];
++            if (blend) {
++                if (a == 0) {
++                    continue;
++                }
++                if (a < 255) {
++                    uint16_t d = le16_to_cpu(*dp);
++                    int dr, dg, db;
++                    if (dpf == 2) {
++                        dr = ((d >> 11) & 0x1f) * 255 / 31; dg = ((d >> 5) & 0x3f) * 255 / 63;
++                    } else {
++                        dr = ((d >> 10) & 0x1f) * 255 / 31; dg = ((d >> 5) & 0x1f) * 255 / 31;
++                    }
++                    db = (d & 0x1f) * 255 / 31;
++                    r = (r * a + dr * (255 - a)) / 255;
++                    g = (g * a + dg * (255 - a)) / 255;
++                    b = (b * a + db * (255 - a)) / 255;
++                }
++            }
++            uint16_t o = dpf == 2 ? ((r >> 3) << 11) | ((g >> 2) << 5) | (b >> 3)
++                                  : ((r >> 3) << 10) | ((g >> 3) << 5) | (b >> 3);
++            *dp = cpu_to_le16(o);
++            dirty = true;
++        }
++        if (dirty) {
++            gmem_rw(s, dbase + y * dpitch + minx * 2, row, w * 2, true);
++        }
++    }
++    g_free(row);
++    g_free(trow);
++}
++
++static void i810_3d(I810State *s, uint32_t *d, int len, int avail)
++{
++    uint32_t c = d[0];
++    int op = (c >> 24) & 0x1f;
++    if (len > avail) {
++        return;
++    }
++    switch (op) {
++    case 0x00: s->colorstage = c; break;
++    case 0x01: s->alphastage = c; break;
++    case 0x05: s->vfmt = c; break;
++    case 0x1c:
++        if (((c >> 16) & 0xff) == 0x10) {
++            s->blendctl = c;
++        }
++        break;
++    case 0x1d: {
++        int sub = (c >> 16) & 0xff;
++        if (sub == 0x00 && (c & 0xffff) == 2) {          /* MAP_INFO */
++            int id = (d[1] >> 28) & 1;
++            s->map1[id] = d[1]; s->map2[id] = d[2]; s->map3[id] = d[3];
++        } else if (sub == 0x85) {
++            s->destvars = d[1];
++        } else if (sub == 0x80) {
++            memcpy(s->drawrect, &d[1], 16);
++        } else if (sub == 0x81) {
++            s->scissor[0] = d[1]; s->scissor[1] = d[2];
++        }
++        break;
++    }
++    case 0x1f: {                                           /* PRIMITIVE */
++        int ptype = (c >> 18) & 0x1f;
++        int ntex = (s->vfmt >> 8) & 3;
++        int vsize = 2 + ((s->vfmt >> 6) & 1) + 2 * ntex;
++        int xyz = (s->vfmt >> 1) & 7;
++        if (xyz == 1) vsize += 1;          /* XYZ */
++        else if (xyz == 2) vsize += 2;     /* XYZW */
++        int nv = (len - 1) / vsize;
++        Vtx v[16];
++        if (nv > 16) nv = 16;
++        for (int i = 0; i < nv; i++) {
++            uint32_t *q = &d[1 + i * vsize];
++            int k = 2 + (xyz == 1 ? 1 : xyz == 2 ? 2 : 0);
++            v[i].x = u2f(q[0]); v[i].y = u2f(q[1]);
++            v[i].argb = (s->vfmt & 0x40) ? q[k++] : 0xffffffff;
++            v[i].u = ntex ? u2f(q[k]) : 0;
++            v[i].v = ntex ? u2f(q[k + 1]) : 0;
++        }
++        uint32_t m1 = s->map1[0], m2 = s->map2[0];
++        int tw, th;
++        if (m2 & 0x80000000u) {
++            tw = 1 << (m2 & 0x1ff); th = 1 << ((m2 >> 16) & 0x1ff);
++        } else {
++            tw = (m2 & 0x1ff) + 1; th = ((m2 >> 16) & 0x1ff) + 1;
++        }
++        int tpitch = 1 << ((m1 & 0xf) + 3);
++        bool blend = (s->blendctl & 0x8) != 0;
++        bool mod_alpha = ((s->alphastage >> 8) & 0xff) == 0x13;
++        s->prims++;
++        if (s->prims < 400) {
++            ilog(s, "PRIM#%u type=%d nv=%d vsize=%d tex=%d map=%08x/%08x/%08x %dx%d "
++                 "pitch=%d blend=%d moda=%d dest=%08x v0=(%.1f,%.1f %.1f,%.1f %08x) "
++                 "v2=(%.1f,%.1f %.1f,%.1f)", s->prims, ptype, nv, vsize, ntex,
++                 m1, m2, s->map3[0], tw, th, tpitch, blend, mod_alpha,
++                 s->dest_info, v[0].x, v[0].y, v[0].u, v[0].v, v[0].argb,
++                 nv > 2 ? v[2].x : 0, nv > 2 ? v[2].y : 0, nv > 2 ? v[2].u : 0,
++                 nv > 2 ? v[2].v : 0);
++        }
++        if (s->prims == 1) {
++            ilog(s, "GTT[0]=%08x [1]=%08x [255]=%08x [256]=%08x [257]=%08x "
++                 "[0x386c]=%08x [0x3f70]=%08x [0x3fff]=%08x",
++                 gtt_entry(s, 0), gtt_entry(s, 1), gtt_entry(s, 255),
++                 gtt_entry(s, 256), gtt_entry(s, 257), gtt_entry(s, 0x386c),
++                 gtt_entry(s, 0x3f70), gtt_entry(s, 0x3fff));
++        }
++        if (tw > 2048 || th > 2048) {
++            break;
++        }
++        for (int i = 0; i + 2 < nv; ) {
++            Vtx *a, *b, *cc;
++            if (ptype == 3 || ptype == 4) {          /* fan / polygon */
++                a = &v[0]; b = &v[i + 1]; cc = &v[i + 2]; i++;
++            } else if (ptype == 1 || ptype == 2) {   /* strip */
++                a = &v[i]; b = &v[i + 1]; cc = &v[i + 2]; i++;
++            } else if (ptype == 7 && i + 2 < nv) {   /* rect: 3 verts */
++                Vtx q[4] = { v[i], v[i + 1], v[i + 2], v[i + 2] };
++                q[3].x = v[i + 2].x; q[3].y = v[i].y;
++                q[3].u = v[i + 2].u; q[3].v = v[i].v;
++                draw_tri(s, &q[0], &q[1], &q[2], ntex, s->map3[0] & ~0xfu, tpitch, tw, th, m1, blend, mod_alpha);
++                draw_tri(s, &q[0], &q[2], &q[3], ntex, s->map3[0] & ~0xfu, tpitch, tw, th, m1, blend, mod_alpha);
++                i += 3;
++                continue;
++            } else {                                  /* triangle list */
++                a = &v[i]; b = &v[i + 1]; cc = &v[i + 2]; i += 3;
++            }
++            draw_tri(s, a, b, cc, ntex, s->map3[0] & ~0xfu, tpitch, tw, th, m1, blend, mod_alpha);
++        }
++        break;
++    }
++    }
++}
++
++/* Returns number of dwords consumed (>=1). */
++static int exec_cmd(I810State *s, uint32_t *d, int avail)
++{
++    uint32_t c = d[0];
++    int client = c >> 29;
++    int len;
++
++    s->ring_cmds++;
++    if (client == 0) {               /* MI */
++        int op = (c >> 23) & 0x3f;
++        switch (op) {
++        case 0x00: /* NOOP */
++        case 0x02: /* USER_INTERRUPT */
++        case 0x03: /* WAIT_FOR_EVENT */
++        case 0x04: /* FLUSH */
++        case 0x0a: /* BATCH_BUFFER_END */
++            if (op != 0) {
++                ilog(s, "RING MI op=%02x %08x", op, c);
++            }
++            return 1;
++        case 0x14: /* FRONTBUFFER_INFO: cmd|pitch<<5, addr, 0 */
++            if (avail >= 2) {
++                s->front_addr = d[1];
++                s->front_pitch = ((c >> 5) & 0x7fff) ? (c >> 5) & 0x7fff : 4096;
++                s->front_valid = true;
++            }
++            if (s->ring_cmds < 5000) {
++                ilog(s, "RING FRONTBUFFER_INFO %08x %08x %08x", c, d[1], d[2]);
++            }
++            return 2;
++        case 0x15: /* DESTBUFFER_INFO: cmd, addr|pitchbits */
++            s->dest_info = d[1];
++            if (s->ring_cmds < 5000) {
++                ilog(s, "RING DESTBUFFER_INFO %08x %08x", c, d[1]);
++            }
++            return 2;
++        case 0x16: /* Z_BUFFER_INFO */
++            return 2;
++        case 0x20: /* STORE_DATA_IMM */
++            len = (c & 0x3f) + 2;
++            ilog(s, "RING MI STORE_DATA_IMM len=%d d1=%08x d2=%08x d3=%08x",
++                 len, avail > 1 ? d[1] : 0, avail > 2 ? d[2] : 0,
++                 avail > 3 ? d[3] : 0);
++            if (avail >= 3) {
++                /* i810: dw1 = physical address, dw2 = data */
++                uint32_t val = cpu_to_le32(d[2]);
++                address_space_write(&address_space_memory, d[1] & ~3u,
++                                    MEMTXATTRS_UNSPECIFIED, &val, 4);
++            }
++            return len;
++        case 0x22: /* LOAD_REGISTER_IMM */
++            len = (c & 0x3f) + 2;
++            return len;
++        case 0x30: /* BATCH_BUFFER */
++            ilog(s, "RING MI BATCH_BUFFER (not executed) %08x", c);
++            return 3;
++        default:
++            s->ring_unknown++;
++            ilog(s, "RING MI unknown op=%02x cmd=%08x", op, c);
++            return 1;
++        }
++    }
++    if (client == 2) {               /* 2D */
++        int op = (c >> 22) & 0x7f;
++        len = (c & 0x1f) + 2;
++        if (len > avail) {
++            return avail;
++        }
++        uint32_t br13 = d[1];
++        int pitch = (int16_t)(br13 & 0xffff);
++        int cpp = bpp_from_br13(br13);
++        switch (op) {
++        case 0x40: { /* COLOR_BLT: br13, h<<16|wbytes, dst, color */
++            int wb = d[2] & 0xffff, h = d[2] >> 16;
++            fill_rect(s, d[3], pitch, 0, 0, wb / cpp, h, cpp, d[4]);
++            return len;
++        }
++        case 0x43: { /* SRC_COPY_BLT: br13, h<<16|wbytes, dst, spitch, src */
++            int wb = d[2] & 0xffff, h = d[2] >> 16;
++            copy_rect(s, d[3], pitch, 0, 0, d[5], (int16_t)(d[4] & 0xffff),
++                      0, 0, wb / cpp, h, cpp);
++            return len;
++        }
++        case 0x50: { /* XY_COLOR_BLT: br13, y1x1, y2x2, dst, color */
++            fill_rect(s, d[4], pitch, d[2] & 0xffff, d[2] >> 16,
++                      d[3] & 0xffff, d[3] >> 16, cpp, d[5]);
++            return len;
++        }
++        case 0x53: { /* XY_SRC_COPY: br13, dy1x1, dy2x2, dst, sy1x1, spitch, src */
++            int x1 = d[2] & 0xffff, y1 = d[2] >> 16;
++            int x2 = d[3] & 0xffff, y2 = d[3] >> 16;
++            copy_rect(s, d[4], pitch, x1, y1, d[7], (int16_t)(d[6] & 0xffff),
++                      d[5] & 0xffff, d[5] >> 16, x2 - x1, y2 - y1, cpp);
++            return len;
++        }
++        default:
++            s->ring_unknown++;
++            ilog(s, "RING 2D unknown op=%02x cmd=%08x len=%d d1=%08x d2=%08x "
++                 "d3=%08x", op, c, len, d[1], avail > 2 ? d[2] : 0,
++                 avail > 3 ? d[3] : 0);
++            return len;
++        }
++    }
++    if (client == 3) {               /* 3D / render state */
++        int op = (c >> 24) & 0x1f;
++        if (op == 0x1d) {
++            len = (c & 0xff) + 2;
++        } else if (op == 0x1f) {
++            len = (c & 0xffff) + 2;
++        } else {
++            len = 1;
++        }
++        i810_3d(s, d, len, avail);
++        if (s->ring3d_logged < 3000) {
++            char b[512];
++            int o = 0;
++            s->ring3d_logged++;
++            for (int i = 1; i < len && i < avail && i < 24; i++) {
++                o += snprintf(b + o, sizeof(b) - o, " %08x", d[i]);
++            }
++            b[o] = 0;
++            ilog(s, "RING 3D op=%02x cmd=%08x len=%d:%s", op, c, len, b);
++        }
++        return len;
++    }
++    s->ring_unknown++;
++    ilog(s, "RING unknown client=%d cmd=%08x", client, c);
++    return 1;
++}
++
++static void ring_run(I810State *s)
++{
++    uint32_t tail = s->regs[0x2030 >> 2] & 0x1ffff8;
++    uint32_t headreg = s->regs[0x2034 >> 2];
++    uint32_t head = headreg & 0x1ffffc;
++    uint32_t start = s->regs[0x2038 >> 2] & 0x03fff000;
++    uint32_t ctl = s->regs[0x203c >> 2];
++    uint32_t size = (((ctl >> 12) & 0x1ff) + 1) << 12;
++    int guard = 0;
++
++    if (!(ctl & 1)) {
++        ilog(s, "RING tail=%x written but ring disabled (ctl=%08x)", tail, ctl);
++        return;
++    }
++    while (head != tail && guard++ < 65536) {
++        uint32_t buf[64];
++        int avail = 0;
++        for (int i = 0; i < 64; i++) {
++            uint32_t off = (head + i * 4) % size;
++            if (off == tail && i) {
++                break;
++            }
++            gmem_rw(s, start + off, &buf[i], 4, false);
++            avail++;
++        }
++        int n = exec_cmd(s, buf, avail);
++        head = (head + n * 4) % size;
++    }
++    s->regs[0x2034 >> 2] = (headreg & ~0x1ffffcu) | (tail & 0x1ffffc);
++}
++
++/* ---------- display ---------- */
++
++static void i810_check_mode(I810State *s)
++{
++    uint32_t pix = s->regs[0x70008 >> 2];
++    int mode = (pix >> 16) & 0xf;
++    uint8_t *cr = s->vga.cr;
++    int cpp;
++
++    switch (mode) {
++    case 2: cpp = 1; break;
++    case 4: case 5: cpp = 2; break;
++    case 6: cpp = 3; break;
++    case 7: cpp = 4; break;
++    default: cpp = 0;
++    }
++    bool hires = cpp != 0;
++    int w = (cr[0x01] + 1) * 8;
++    int h = (cr[0x12] | ((cr[0x31] & 0x0f) << 8)) + 1;
++    int pitch = ((((cr[0x41] & 0x0f) << 8) | cr[0x13]) * 8);
++    uint32_t base = cr[0x0d] | (cr[0x0c] << 8) | ((cr[0x40] & 0x3f) << 16) |
++                    (cr[0x42] << 22);
++    if (w < 64 || h < 64 || w > 2048 || h > 2048) {
++        hires = false;
++    }
++    if (hires != s->hires || w != s->hw || h != s->hh || cpp * 8 != s->hbpp ||
++        pitch != s->hpitch || base * 4 != s->hstart) {
++        ilog(s, "CRTC 00-18: %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x | 30-35: %02x %02x %02x %02x %02x %02x 39=%02x 40-42=%02x %02x %02x",
++             cr[0],cr[1],cr[2],cr[3],cr[4],cr[5],cr[6],cr[7],cr[8],cr[9],cr[10],cr[11],cr[12],cr[13],cr[14],cr[15],cr[16],cr[17],cr[18],cr[19],cr[20],cr[21],cr[22],cr[23],cr[24],
++             cr[0x30],cr[0x31],cr[0x32],cr[0x33],cr[0x34],cr[0x35],cr[0x39],cr[0x40],cr[0x41],cr[0x42]);
++        ilog(s, "MODE hires=%d %dx%d cpp=%d pitch=%d start=%08x pixconf=%08x "
++             "GR06=%02x", hires, w, h, cpp, pitch, base * 4, pix, s->vga.gr[6]);
++    }
++    s->hires = hires;
++    s->hw = w;
++    s->hh = h;
++    s->hbpp = cpp * 8;
++    s->hpitch = pitch ? pitch : w * cpp;
++    s->hstart = s->front_valid ? (s->front_addr & 0x03fffff8) : base * 4;
++}
++
++static void i810_update(void *opaque)
++{
++    I810State *s = opaque;
++    i810_check_mode(s);
++    if (!s->hires) {
++        s->vga.hw_ops->gfx_update(&s->vga);
++        return;
++    }
++    DisplaySurface *ds = qemu_console_surface(s->vga.con);
++    if (!ds || surface_width(ds) != s->hw || surface_height(ds) != s->hh ||
++        surface_bits_per_pixel(ds) != 32) {
++        qemu_console_resize(s->vga.con, s->hw, s->hh);
++        ds = qemu_console_surface(s->vga.con);
++    }
++    int cpp = s->hbpp / 8;
++    uint8_t *line = g_malloc(s->hw * 4);
++    uint8_t *dst = surface_data(ds);
++    int dstride = surface_stride(ds);
++    for (int y = 0; y < s->hh; y++) {
++        uint32_t *o = (uint32_t *)(dst + y * dstride);
++        gmem_rw(s, s->hstart + y * s->hpitch, line, s->hw * cpp, false);
++        for (int x = 0; x < s->hw; x++) {
++            uint32_t r, g, b;
++            if (cpp == 2) {
++                uint16_t p = line[2 * x] | (line[2 * x + 1] << 8);
++                if (s->hbpp == 16 && ((s->regs[0x70008 >> 2] >> 16) & 0xf) == 4) {
++                    r = (p >> 10) & 0x1f; g = (p >> 5) & 0x1f; b = p & 0x1f;
++                    r = r << 3 | r >> 2; g = g << 3 | g >> 2; b = b << 3 | b >> 2;
++                } else {
++                    r = (p >> 11) & 0x1f; g = (p >> 5) & 0x3f; b = p & 0x1f;
++                    r = r << 3 | r >> 2; g = g << 2 | g >> 4; b = b << 3 | b >> 2;
++                }
++            } else if (cpp == 1) {
++                uint8_t i = line[x];
++                r = s->vga.palette[i * 3] << 2;
++                g = s->vga.palette[i * 3 + 1] << 2;
++                b = s->vga.palette[i * 3 + 2] << 2;
++            } else {
++                b = line[x * cpp]; g = line[x * cpp + 1]; r = line[x * cpp + 2];
++            }
++            o[x] = rgb_to_pixel32(r, g, b);
++        }
++    }
++    g_free(line);
++    dpy_gfx_update_full(s->vga.con);
++}
++
++static void i810_invalidate(void *opaque)
++{
++    I810State *s = opaque;
++    s->vga.hw_ops->invalidate(&s->vga);
++}
++
++static void i810_text_update(void *opaque, console_ch_t *chardata)
++{
++    I810State *s = opaque;
++    s->vga.hw_ops->text_update(&s->vga, chardata);
++}
++
++static const GraphicHwOps i810_gfx_ops = {
++    .invalidate = i810_invalidate,
++    .gfx_update = i810_update,
++    .text_update = i810_text_update,
++};
++
++/* ---------- MMIO ---------- */
++
++static const char *reg_name(hwaddr a)
++{
++    switch (a) {
++    case 0x2000 ... 0x201c: return "FENCE";
++    case 0x2020: return "PGTBL_CTL";
++    case 0x2024: return "PGTBL_ER";
++    case 0x2030: return "PRB0_TAIL";
++    case 0x2034: return "PRB0_HEAD";
++    case 0x2038: return "PRB0_START";
++    case 0x203c: return "PRB0_CTL";
++    case 0x2040 ... 0x204c: return "PRB1";
++    case 0x2098: return "HWSTAM";
++    case 0x20a0: return "IER";
++    case 0x20a4: return "IIR";
++    case 0x20a8: return "IMR";
++    case 0x20ac: return "ISR";
++    case 0x20c0: return "INSTPM";
++    case 0x20d8: return "FW_BLC";
++    case 0x3000 ... 0x3fff: return "MISC3xxx";
++    case 0x5000 ... 0x50ff: return "GPIO";
++    case 0x6000 ... 0x60ff: return "DCLK/PLL";
++    case 0x70000 ... 0x7ffff: return "PIPE/DISP";
++    default: return "?";
++    }
++}
++
++static uint64_t mmio_read(void *opaque, hwaddr addr, unsigned size)
++{
++    I810State *s = opaque;
++    uint64_t v;
++
++    if (addr >= 0x3b0 && addr < 0x3e0) {
++        return vgaio_read(s, addr - 0x3b0, size);
++    }
++    v = 0;
++    memcpy(&v, (uint8_t *)s->regs + addr, size);
++    v = le64_to_cpu(v);
++    if (addr >= GTT_OFF && addr < GTT_OFF + GTT_ENTRIES * 4) {
++        return v;
++    }
++    switch (addr & ~3) {
++    case 0x2034:       /* ring head: always caught up */
++        break;
++    case 0x20ac:       /* ISR */
++    case 0x20a4:       /* IIR */
++        break;
++    case 0x5010: case 0x5014: case 0x5018: case 0x501c: {
++        /* GPIO/I2C: report SCL/SDA inputs high (idle, nobody answers) */
++        uint32_t x = (uint32_t)v | (1u << 4) | (1u << 12);
++        v = x >> ((addr & 3) * 8);
++        break;
++    }
++    case 0x70008:      /* PIXCONF / PIPEACONF: report enabled */
++        v |= 0;
++        break;
++    }
++    if (log_ok(s, addr)) {
++        ilog(s, "MMIO RD %05" HWADDR_PRIx " %-10s sz=%u -> %08" PRIx64,
++             addr, reg_name(addr & ~3), size, v);
++    }
++    return v;
++}
++
++static void mmio_write(void *opaque, hwaddr addr, uint64_t val, unsigned size)
++{
++    I810State *s = opaque;
++
++    if (addr >= 0x3b0 && addr < 0x3e0) {
++        vgaio_write(s, addr - 0x3b0, val, size);
++        return;
++    }
++    uint64_t v = cpu_to_le64(val);
++    memcpy((uint8_t *)s->regs + addr, &v, size);
++    if (addr >= GTT_OFF && addr < GTT_OFF + GTT_ENTRIES * 4) {
++        return;
++    }
++    if (log_ok(s, addr)) {
++        ilog(s, "MMIO WR %05" HWADDR_PRIx " %-10s sz=%u <- %08" PRIx64,
++             addr, reg_name(addr & ~3), size, val);
++    }
++    switch (addr & ~3) {
++    case 0x2030:
++        if (s->win_wr && s->ring_cmds < 20000) {
++            ilog(s, "APER writes since last tail: %" PRIu64 " range %08x-%08x",
++                 s->win_wr, s->win_min, s->win_max);
++        }
++        s->win_wr = 0; s->win_min = 0xffffffff; s->win_max = 0;
++        ring_run(s);
++        break;
++    case 0x20a4:  /* IIR: write 1 to clear */
++        s->regs[0x20a4 >> 2] = 0;
++        break;
++    case 0x70008:
++        i810_check_mode(s);
++        break;
++    }
++}
++
++static const MemoryRegionOps mmio_ops = {
++    .read = mmio_read,
++    .write = mmio_write,
++    .endianness = DEVICE_LITTLE_ENDIAN,
++    .valid = { .min_access_size = 1, .max_access_size = 4 },
++    .impl = { .min_access_size = 1, .max_access_size = 4 },
++};
++
++/* ---------- device ---------- */
++
++static void i810_exit_notify(Notifier *n, void *data);
++
++static void i810_realize(PCIDevice *dev, Error **errp)
++{
++    I810State *s = I810_STUB(dev);
++    const char *lp = getenv("I810_LOG");
++
++    s->log = fopen(lp ? lp : "/tmp/i810.log", "w");
++    s->regs = g_malloc0(MMIO_SIZE);
++    s->stolen = g_malloc0(STOLEN_SIZE);
++    s->ram_top = MACHINE(qdev_get_machine())->ram_size;
++
++    s->vga.vram_size_mb = 16;
++    if (!vga_common_init(&s->vga, OBJECT(dev), errp)) {
++        return;
++    }
++    /* legacy memory 0xa0000 + VBE ports, but our own 0x3b0-0x3df ports */
++    vga_init(&s->vga, OBJECT(dev), pci_address_space(dev),
++             pci_address_space_io(dev), false);
++    memory_region_init_io(&s->vgaio, OBJECT(dev), &vgaio_ops, s,
++                          "i810.vgaio", 0x30);
++    memory_region_add_subregion(pci_address_space_io(dev), 0x3b0, &s->vgaio);
++
++    s->vga.con = graphic_console_init(DEVICE(dev), 0, &i810_gfx_ops, s);
++
++    memory_region_init_io(&s->aper, OBJECT(dev), &aper_ops, s,
++                          "i810.aperture", APER_SIZE);
++    memory_region_init_io(&s->mmio, OBJECT(dev), &mmio_ops, s,
++                          "i810.mmio", MMIO_SIZE);
++    pci_register_bar(dev, 0, PCI_BASE_ADDRESS_SPACE_MEMORY |
++                     PCI_BASE_ADDRESS_MEM_PREFETCH, &s->aper);
++    pci_register_bar(dev, 1, PCI_BASE_ADDRESS_SPACE_MEMORY, &s->mmio);
++
++    pci_set_word(dev->config + PCI_DEVICE_ID, s->devid);
++    pci_set_byte(dev->config + PCI_INTERRUPT_PIN, 1);
++    s->exit_notifier.notify = i810_exit_notify;
++    qemu_add_exit_notifier(&s->exit_notifier);
++    ilog(s, "i810-stub realized devid=8086:%04x", s->devid);
++}
++
++static void i810_dump(I810State *s)
++{
++    /* I810_DUMP="gaddr:len:path,..." dumps graphics memory at exit */
++    const char *e = getenv("I810_DUMP");
++    if (!e) {
++        return;
++    }
++    gchar **items = g_strsplit(e, ",", -1);
++    for (int i = 0; items[i]; i++) {
++        gchar **f = g_strsplit(items[i], ":", 3);
++        if (f[0] && f[1] && f[2]) {
++            uint32_t ga = strtoul(f[0], NULL, 0), len = strtoul(f[1], NULL, 0);
++            uint8_t *b = g_malloc(len);
++            gmem_rw(s, ga, b, len, false);
++            g_file_set_contents(f[2], (char *)b, len, NULL);
++            g_free(b);
++        }
++        g_strfreev(f);
++    }
++    g_strfreev(items);
++}
++
++static void i810_exit_notify(Notifier *n, void *data)
++{
++    I810State *s = container_of(n, I810State, exit_notifier);
++    i810_dump(s);
++    ilog(s, "exit: aper rd=%" PRIu64 " wr=%" PRIu64 " unmapped=%" PRIu64
++         " ring cmds=%u unknown=%u prims=%u", s->aper_rd, s->aper_wr,
++         s->aper_unmapped, s->ring_cmds, s->ring_unknown, s->prims);
++}
++
++static void i810_exit(PCIDevice *dev)
++{
++    I810State *s = I810_STUB(dev);
++    i810_dump(s);
++    ilog(s, "exit: aper rd=%" PRIu64 " wr=%" PRIu64 " unmapped=%" PRIu64
++         " ring cmds=%u unknown=%u", s->aper_rd, s->aper_wr, s->aper_unmapped,
++         s->ring_cmds, s->ring_unknown);
++    graphic_console_close(s->vga.con);
++}
++
++static const Property i810_props[] = {
++    DEFINE_PROP_UINT32("devid", I810State, devid, 0x7121),
++};
++
++static void i810_class_init(ObjectClass *klass, void *data)
++{
++    DeviceClass *dc = DEVICE_CLASS(klass);
++    PCIDeviceClass *k = PCI_DEVICE_CLASS(klass);
++
++    k->realize = i810_realize;
++    k->exit = i810_exit;
++    k->vendor_id = PCI_VENDOR_ID_INTEL;
++    k->device_id = 0x7121;
++    k->class_id = PCI_CLASS_DISPLAY_VGA;
++    k->romfile = "vgabios-i810stub.bin";
++    device_class_set_props(dc, i810_props);
++    set_bit(DEVICE_CATEGORY_DISPLAY, dc->categories);
++    dc->hotpluggable = false;
++}
++
++static const TypeInfo i810_info = {
++    .name = TYPE_I810_STUB,
++    .parent = TYPE_PCI_DEVICE,
++    .instance_size = sizeof(I810State),
++    .class_init = i810_class_init,
++    .interfaces = (InterfaceInfo[]) {
++        { INTERFACE_CONVENTIONAL_PCI_DEVICE },
++        { },
++    },
++};
++
++static void i810_register_types(void)
++{
++    type_register_static(&i810_info);
++}
++
++type_init(i810_register_types)
+diff --git a/hw/display/meson.build b/hw/display/meson.build
+index 90e6c04..9ea6e30 100644
+--- a/hw/display/meson.build
++++ b/hw/display/meson.build
+@@ -17,6 +17,7 @@ system_ss.add(when: 'CONFIG_SSD0323', if_true: files('ssd0323.c'))
+ system_ss.add(when: 'CONFIG_XEN_BUS', if_true: files('xenfb.c'))
+ 
+ system_ss.add(when: 'CONFIG_VGA_PCI', if_true: files('vga-pci.c'))
++system_ss.add(when: 'CONFIG_VGA_PCI', if_true: files('i810-stub.c'))
+ system_ss.add(when: 'CONFIG_VGA_ISA', if_true: files('vga-isa.c'))
+ system_ss.add(when: 'CONFIG_VGA_MMIO', if_true: files('vga-mmio.c'))
+ system_ss.add(when: 'CONFIG_VMWARE_VGA', if_true: files('vmware_vga.c'))
